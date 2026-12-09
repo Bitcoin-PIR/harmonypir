@@ -27,6 +27,10 @@ use crate::relocation::{RelocationDS, EMPTY};
 pub const PRP_HMR12: u8 = 0;
 /// Legacy wire identifier for the FastPRP backend.
 pub const PRP_FASTPRP: u8 = 1;
+/// Post-quantum (AES-256) wire identifier for the HMR12/Hoang PRP backend.
+pub const PRP_HMR12_256: u8 = 3;
+/// Post-quantum (AES-256) wire identifier for the FastPRP backend.
+pub const PRP_FASTPRP_256: u8 = 4;
 
 /// PRP backend used by a remote client group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +38,24 @@ pub const PRP_FASTPRP: u8 = 1;
 pub enum PrpBackend {
     Hmr12 = PRP_HMR12,
     FastPrp = PRP_FASTPRP,
+    Hmr12Aes256 = PRP_HMR12_256,
+    FastPrpAes256 = PRP_FASTPRP_256,
+}
+
+impl PrpBackend {
+    /// Returns true if this backend uses a 256-bit AES-256 key.
+    pub const fn is_256(self) -> bool {
+        matches!(self, Self::Hmr12Aes256 | Self::FastPrpAes256)
+    }
+
+    /// Required master key length in bytes (16 for AES-128, 32 for AES-256).
+    pub const fn key_len(self) -> usize {
+        if self.is_256() {
+            32
+        } else {
+            16
+        }
+    }
 }
 
 impl TryFrom<u8> for PrpBackend {
@@ -43,6 +65,8 @@ impl TryFrom<u8> for PrpBackend {
         match value {
             PRP_HMR12 => Ok(Self::Hmr12),
             PRP_FASTPRP => Ok(Self::FastPrp),
+            PRP_HMR12_256 => Ok(Self::Hmr12Aes256),
+            PRP_FASTPRP_256 => Ok(Self::FastPrpAes256),
             unsupported => Err(RemoteError::new(format!(
                 "unsupported HarmonyPIR PRP backend: {unsupported}"
             ))),
@@ -98,6 +122,23 @@ pub fn derive_group_key(master_key: &[u8], group_id: u32) -> [u8; 16] {
     key
 }
 
+/// Derive a deterministic 32-byte per-group key from a >= 32-byte master key.
+pub fn derive_group_key_256(master_key: &[u8], group_id: u32) -> Result<[u8; 32]> {
+    if master_key.len() < 32 {
+        return Err(RemoteError::new(format!(
+            "AES-256 PRP backend requires a >= 32-byte master key, got {}",
+            master_key.len()
+        )));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&master_key[..32]);
+    let id_bytes = group_id.to_le_bytes();
+    for i in 0..4 {
+        key[28 + i] ^= id_bytes[i];
+    }
+    Ok(key)
+}
+
 /// Compute the balanced segment size `T ~= sqrt(2N)`.
 pub fn find_best_t(n: u32) -> u32 {
     let two_n = 2 * n as u64;
@@ -134,8 +175,8 @@ pub fn pad_n_for_t(n: u32, t: u32) -> Result<(u32, u32)> {
 
 fn validate_backend(backend: PrpBackend) -> Result<()> {
     match backend {
-        PrpBackend::Hmr12 => Ok(()),
-        PrpBackend::FastPrp => {
+        PrpBackend::Hmr12 | PrpBackend::Hmr12Aes256 => Ok(()),
+        PrpBackend::FastPrp | PrpBackend::FastPrpAes256 => {
             #[cfg(feature = "fastprp-prp")]
             {
                 Ok(())
@@ -150,9 +191,26 @@ fn validate_backend(backend: PrpBackend) -> Result<()> {
     }
 }
 
+enum GroupPrpKey {
+    Aes128([u8; 16]),
+    Aes256([u8; 32]),
+}
+
+fn derive_group_key_for_backend(
+    backend: PrpBackend,
+    master_key: &[u8],
+    group_id: u32,
+) -> Result<GroupPrpKey> {
+    if backend.is_256() {
+        Ok(GroupPrpKey::Aes256(derive_group_key_256(master_key, group_id)?))
+    } else {
+        Ok(GroupPrpKey::Aes128(derive_group_key(master_key, group_id)))
+    }
+}
+
 fn build_prp(
     backend: PrpBackend,
-    key: &[u8; 16],
+    key: &GroupPrpKey,
     domain: usize,
     n: u32,
     cache: &[u8],
@@ -160,38 +218,75 @@ fn build_prp(
     validate_backend(backend)?;
     #[cfg(not(feature = "fastprp-prp"))]
     let _ = cache;
-    match backend {
-        PrpBackend::Hmr12 => Ok(Box::new(HoangPrp::new(domain, compute_rounds(n), key))),
+    match (backend, key) {
+        (PrpBackend::Hmr12, GroupPrpKey::Aes128(k)) => {
+            Ok(Box::new(HoangPrp::new(domain, compute_rounds(n), k)))
+        }
+        (PrpBackend::Hmr12Aes256, GroupPrpKey::Aes256(k)) => {
+            Ok(Box::new(HoangPrp::new_256(domain, compute_rounds(n), k)))
+        }
         #[cfg(feature = "fastprp-prp")]
-        PrpBackend::FastPrp => {
+        (PrpBackend::FastPrp, GroupPrpKey::Aes128(k)) => {
             if cache.is_empty() {
-                Ok(Box::new(FastPrpWrapper::new(key, domain)))
+                Ok(Box::new(FastPrpWrapper::new(k, domain)))
             } else {
-                Ok(Box::new(FastPrpWrapper::from_cache(key, domain, cache)))
+                Ok(Box::new(FastPrpWrapper::from_cache(k, domain, cache)))
+            }
+        }
+        #[cfg(feature = "fastprp-prp")]
+        (PrpBackend::FastPrpAes256, GroupPrpKey::Aes256(k)) => {
+            if cache.is_empty() {
+                Ok(Box::new(FastPrpWrapper::new_256(k, domain)))
+            } else {
+                Ok(Box::new(FastPrpWrapper::from_cache_256(k, domain, cache)))
             }
         }
         #[cfg(not(feature = "fastprp-prp"))]
-        PrpBackend::FastPrp => unreachable!("validate_backend rejects FastPRP"),
+        (PrpBackend::FastPrp | PrpBackend::FastPrpAes256, _) => {
+            unreachable!("validate_backend rejects FastPRP")
+        }
+        _ => Err(RemoteError::new("PRP backend and group key width mismatch")),
     }
 }
 
-fn save_prp_cache(backend: PrpBackend, key: &[u8; 16], domain: usize, existing: &[u8]) -> Vec<u8> {
+fn save_prp_cache(
+    backend: PrpBackend,
+    key: &GroupPrpKey,
+    domain: usize,
+    existing: &[u8],
+) -> Vec<u8> {
     #[cfg(feature = "fastprp-prp")]
-    if backend == PrpBackend::FastPrp {
+    if matches!(backend, PrpBackend::FastPrp | PrpBackend::FastPrpAes256) {
         if !existing.is_empty() {
             return existing.to_vec();
         }
-        return FastPrpWrapper::new(key, domain).save_cache();
+        return match key {
+            GroupPrpKey::Aes128(k) => FastPrpWrapper::new(k, domain).save_cache(),
+            GroupPrpKey::Aes256(k) => FastPrpWrapper::new_256(k, domain).save_cache(),
+        };
     }
     let _ = (backend, key, domain, existing);
     Vec::new()
 }
 
-fn make_rng_seed(key: &[u8; 16], group_id: u32, query_count: u32) -> [u8; 32] {
+fn make_rng_seed(key: &GroupPrpKey, group_id: u32, query_count: u32) -> [u8; 32] {
     let mut seed = [0u8; 32];
-    seed[..16].copy_from_slice(key);
-    seed[16..20].copy_from_slice(&group_id.to_le_bytes());
-    seed[20..24].copy_from_slice(&query_count.to_le_bytes());
+    match key {
+        GroupPrpKey::Aes128(k) => {
+            seed[..16].copy_from_slice(k);
+            seed[16..20].copy_from_slice(&group_id.to_le_bytes());
+            seed[20..24].copy_from_slice(&query_count.to_le_bytes());
+        }
+        GroupPrpKey::Aes256(k) => {
+            seed.copy_from_slice(k);
+            let gid_bytes = group_id.to_le_bytes();
+            let qc_bytes = query_count.to_le_bytes();
+            for i in 0..4 {
+                seed[24 + i] ^= gid_bytes[i];
+                seed[28 + i] ^= qc_bytes[i];
+            }
+        }
+    }
     seed
 }
 
@@ -329,7 +424,7 @@ impl RemoteClient {
             ));
         }
 
-        let key = derive_group_key(master_key, group_id);
+        let key = derive_group_key_for_backend(backend, master_key, group_id)?;
         let domain = 2 * params.n;
         let prp_cache = save_prp_cache(backend, &key, domain, &[]);
         let prp = build_prp(backend, &key, domain, padded_n, &prp_cache)?;
@@ -686,7 +781,7 @@ impl RemoteClient {
             )));
         }
 
-        let key = derive_group_key(master_key, group_id);
+        let key = derive_group_key_for_backend(backend, master_key, group_id)?;
         let domain = params
             .n
             .checked_mul(2)
@@ -1167,6 +1262,59 @@ mod tests {
         let state = client.serialize_legacy_state().unwrap();
         let restored = RemoteClient::deserialize_legacy_state(&state, &key, 9).unwrap();
         assert_eq!(restored.backend(), PrpBackend::FastPrp);
+        assert_eq!(restored.serialize_legacy_state().unwrap(), state);
+    }
+
+    #[test]
+    fn hmr12_aes256_end_to_end_query_and_state_roundtrip() {
+        let key = [0x9du8; 32];
+        let short = [0x9du8; 16];
+        assert!(RemoteClient::new_with_backend(64, 8, 8, &short, 2, PrpBackend::Hmr12Aes256).is_err());
+
+        let db = test_db(64, 8);
+        let mut client =
+            RemoteClient::new_with_backend(64, 8, 8, &key, 2, PrpBackend::Hmr12Aes256).unwrap();
+        let mut hints = vec![vec![0u8; 8]; client.params.m];
+        for (index, row) in db.iter().enumerate() {
+            let segment = client.ds.locate(index).unwrap() / client.params.t;
+            xor_into(&mut hints[segment], row);
+        }
+        client.load_hints(&hints.into_iter().flatten().collect::<Vec<_>>()).unwrap();
+
+        let request = client.build_request(19).unwrap();
+        let resp = response(&request, &db, 8);
+        assert_eq!(client.process_response(&resp).unwrap(), db[19]);
+
+        let state = client.serialize_legacy_state().unwrap();
+        let mut restored = RemoteClient::deserialize_legacy_state(&state, &key, 2).unwrap();
+        assert_eq!(restored.backend(), PrpBackend::Hmr12Aes256);
+        let req2 = restored.build_request(44).unwrap();
+        let resp2 = response(&req2, &db, 8);
+        assert_eq!(restored.process_response(&resp2).unwrap(), db[44]);
+        assert!(RemoteClient::deserialize_legacy_state(&state, &short, 2).is_err());
+    }
+
+    #[cfg(feature = "fastprp-prp")]
+    #[test]
+    fn fastprp_aes256_end_to_end_query_and_state_roundtrip() {
+        let key = [0xa7u8; 32];
+        let db = test_db(64, 8);
+        let mut client =
+            RemoteClient::new_with_backend(64, 8, 8, &key, 5, PrpBackend::FastPrpAes256).unwrap();
+        let mut hints = vec![vec![0u8; 8]; client.params.m];
+        for (index, row) in db.iter().enumerate() {
+            let segment = client.ds.locate(index).unwrap() / client.params.t;
+            xor_into(&mut hints[segment], row);
+        }
+        client.load_hints(&hints.into_iter().flatten().collect::<Vec<_>>()).unwrap();
+
+        let request = client.build_request(11).unwrap();
+        let resp = response(&request, &db, 8);
+        assert_eq!(client.process_response(&resp).unwrap(), db[11]);
+
+        let state = client.serialize_legacy_state().unwrap();
+        let restored = RemoteClient::deserialize_legacy_state(&state, &key, 5).unwrap();
+        assert_eq!(restored.backend(), PrpBackend::FastPrpAes256);
         assert_eq!(restored.serialize_legacy_state().unwrap(), state);
     }
 }
