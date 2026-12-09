@@ -20,7 +20,7 @@ num-bigint = "0.4"
 rayon = { version = "1.10", optional = true }
 
 # Optional PRP backends
-fastprp = { git = "https://github.com/Bitcoin-PIR/fastprp.git", rev = "eaf1ee787c051c1250329cbe645c157e085af6e2", optional = true }
+fastprp = { git = "https://github.com/Bitcoin-PIR/fastprp.git", rev = "1a763c7d5c17f01377c879a3faaae15835a86bc5", optional = true }
 alf-nt = { git = "https://github.com/Bitcoin-PIR/ALF.git", rev = "e2e0b3d6a231f2a3491d07a4facbf69d4e5ae607", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 bincode = { version = "1", optional = true }

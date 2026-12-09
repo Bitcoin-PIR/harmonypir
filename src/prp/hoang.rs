@@ -41,9 +41,32 @@
 //! rounds, this is achieved.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
-use aes::{Aes128, Block};
+use aes::{Aes128, Aes256, Block};
 
 use super::Prp;
+
+enum AesCipher {
+    Aes128(Aes128),
+    Aes256(Aes256),
+}
+
+impl AesCipher {
+    #[inline(always)]
+    fn encrypt_block(&self, block: &mut Block) {
+        match self {
+            Self::Aes128(c) => c.encrypt_block(block),
+            Self::Aes256(c) => c.encrypt_block(block),
+        }
+    }
+
+    #[inline(always)]
+    fn encrypt_blocks(&self, blocks: &mut [Block]) {
+        match self {
+            Self::Aes128(c) => c.encrypt_blocks(blocks),
+            Self::Aes256(c) => c.encrypt_blocks(blocks),
+        }
+    }
+}
 
 /// Small-domain PRP using the optimized Hoang et al. card shuffle (Algorithm 5).
 ///
@@ -56,23 +79,16 @@ pub struct HoangPrp {
     /// Precomputed round keys: K[i] ∈ [0, domain_size).
     round_keys: Vec<usize>,
     /// The AES cipher instance, used for deriving round functions.
-    cipher: Aes128,
+    cipher: AesCipher,
 }
 
 /// Phase size: number of rounds per phase.
 const BETA: usize = 4;
 
 impl HoangPrp {
-    /// Create a new small-domain PRP.
-    ///
-    /// - `domain_size`: the permutation domain [N'].
-    /// - `r`: number of rounds (must be a multiple of BETA = 4).
-    /// - `key`: 16-byte AES key.
-    pub fn new(domain_size: usize, r: usize, key: &[u8; 16]) -> Self {
+    fn from_cipher(domain_size: usize, r: usize, cipher: AesCipher) -> Self {
         assert!(r % BETA == 0, "r must be a multiple of BETA={BETA}");
         assert!(domain_size >= 2, "domain must be >= 2");
-
-        let cipher = Aes128::new(key.into());
 
         // Precompute round keys: K[i] = AES_k("key" || i) mod domain_size
         let round_keys: Vec<usize> = (0..r)
@@ -92,6 +108,20 @@ impl HoangPrp {
             round_keys,
             cipher,
         }
+    }
+
+    /// Create a new small-domain PRP.
+    ///
+    /// - `domain_size`: the permutation domain [N'].
+    /// - `r`: number of rounds (must be a multiple of BETA = 4).
+    /// - `key`: 16-byte AES key.
+    pub fn new(domain_size: usize, r: usize, key: &[u8; 16]) -> Self {
+        Self::from_cipher(domain_size, r, AesCipher::Aes128(Aes128::new(key.into())))
+    }
+
+    /// Create a new small-domain PRP keyed with AES-256 (post-quantum 128-bit security).
+    pub fn new_256(domain_size: usize, r: usize, key: &[u8; 32]) -> Self {
+        Self::from_cipher(domain_size, r, AesCipher::Aes256(Aes256::new(key.into())))
     }
 
     /// Execute the shuffle on position X for a range of phases, in given direction.
@@ -492,5 +522,27 @@ mod tests {
         }
 
         assert_eq!(sequential, four_way, "4-way must match sequential at domain={}", domain);
+    }
+
+    #[test]
+    fn test_aes256_roundtrip_and_key_sensitivity() {
+        let domain = 100;
+        let r = 44;
+        let key1 = [0x42u8; 32];
+        let mut key2 = [0x42u8; 32];
+        key2[31] ^= 0x01;
+
+        let prp1 = HoangPrp::new_256(domain, r, &key1);
+        let prp2 = HoangPrp::new_256(domain, r, &key2);
+
+        let mut out1: Vec<usize> = (0..domain).map(|x| prp1.forward(x)).collect();
+        let out2: Vec<usize> = (0..domain).map(|x| prp2.forward(x)).collect();
+        assert_ne!(out1, out2);
+
+        for (x, &y) in out1.iter().enumerate() {
+            assert_eq!(prp1.inverse(y), x);
+        }
+        out1.sort();
+        assert_eq!(out1, (0..domain).collect::<Vec<_>>());
     }
 }

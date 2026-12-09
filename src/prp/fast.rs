@@ -20,7 +20,7 @@
 //! and reload this cache, avoiding the rebuild cost on subsequent runs.
 
 use aes::cipher::{BlockEncrypt, KeyInit};
-use aes::{Aes128, Block};
+use aes::{Aes128, Aes256, Block};
 use fastprp::{CounterCache, FastPrp, PartitionCache};
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,12 @@ impl FastPrpWrapper {
         Self { inner, domain_size }
     }
 
+    /// Create a new AES-256 FastPRP for the given domain (post-quantum 128-bit security).
+    pub fn new_256(key: &[u8; 32], domain_size: usize) -> Self {
+        let inner = FastPrp::new_256(key, domain_size as u64);
+        Self { inner, domain_size }
+    }
+
     /// Create with a group-specific derived key.
     ///
     /// `K_group = AES_ECB(master_key, group_id as LE bytes)`.
@@ -63,15 +69,25 @@ impl FastPrpWrapper {
         Self::new(&derived, domain_size)
     }
 
+    /// Create an AES-256 FastPRP with a 256-bit group-specific derived key.
+    pub fn with_group_256(master_key: &[u8; 32], group_id: u64, domain_size: usize) -> Self {
+        let derived = derive_group_key_256(master_key, group_id);
+        Self::new_256(&derived, domain_size)
+    }
+
     /// Reconstruct from a key and previously saved cache bytes.
     ///
     /// Skips the expensive cache-building step.
     pub fn from_cache(key: &[u8; 16], domain_size: usize, cache_bytes: &[u8]) -> Self {
-        let data: CacheData =
-            bincode::deserialize(cache_bytes).expect("failed to deserialize FastPRP cache");
-        let cc = CounterCache::from_raw(data.stride, data.num_depths, data.n, data.counter_cache);
-        let pc = PartitionCache::from_raw(data.partition_depths);
+        let (cc, pc) = decode_cache_parts(cache_bytes);
         let inner = FastPrp::from_parts(key, domain_size as u64, cc, pc);
+        Self { inner, domain_size }
+    }
+
+    /// Reconstruct an AES-256 FastPRP from a 32-byte key and saved cache bytes.
+    pub fn from_cache_256(key: &[u8; 32], domain_size: usize, cache_bytes: &[u8]) -> Self {
+        let (cc, pc) = decode_cache_parts(cache_bytes);
+        let inner = FastPrp::from_parts_256(key, domain_size as u64, cc, pc);
         Self { inner, domain_size }
     }
 
@@ -133,6 +149,14 @@ impl BatchPrp for FastPrpWrapper {
     }
 }
 
+fn decode_cache_parts(cache_bytes: &[u8]) -> (CounterCache, PartitionCache) {
+    let data: CacheData =
+        bincode::deserialize(cache_bytes).expect("failed to deserialize FastPRP cache");
+    let cc = CounterCache::from_raw(data.stride, data.num_depths, data.n, data.counter_cache);
+    let pc = PartitionCache::from_raw(data.partition_depths);
+    (cc, pc)
+}
+
 /// Derive a group-specific key: `AES_ECB(master_key, group_id)`.
 fn derive_group_key(master_key: &[u8; 16], group_id: u64) -> [u8; 16] {
     let cipher = Aes128::new(master_key.into());
@@ -140,6 +164,20 @@ fn derive_group_key(master_key: &[u8; 16], group_id: u64) -> [u8; 16] {
     block[..8].copy_from_slice(&group_id.to_le_bytes());
     cipher.encrypt_block(&mut block);
     block.into()
+}
+
+/// Derive a 256-bit group key using two domain-separated AES-256 ECB blocks.
+fn derive_group_key_256(master_key: &[u8; 32], group_id: u64) -> [u8; 32] {
+    let cipher = Aes256::new(master_key.into());
+    let mut out = [0u8; 32];
+    for (half, tag) in [0u64, 1u64].into_iter().enumerate() {
+        let mut block = Block::default();
+        block[..8].copy_from_slice(&group_id.to_le_bytes());
+        block[8..16].copy_from_slice(&tag.to_le_bytes());
+        cipher.encrypt_block(&mut block);
+        out[half * 16..(half + 1) * 16].copy_from_slice(&block);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -228,6 +266,30 @@ mod tests {
         assert_eq!(outputs, (0..domain).collect::<Vec<_>>());
         for x in 0..domain {
             assert_eq!(prp.inverse(prp.forward(x)), x);
+        }
+    }
+
+    #[test]
+    fn test_aes256_roundtrip_batch_and_cache() {
+        let key1 = [0x24u8; 32];
+        let mut key2 = [0x24u8; 32];
+        key2[31] ^= 0x80;
+        let domain = 128;
+
+        let p1 = FastPrpWrapper::with_group_256(&key1, 0, domain);
+        let p2 = FastPrpWrapper::with_group_256(&key2, 0, domain);
+        let o1 = p1.batch_forward();
+        let o2 = p2.batch_forward();
+        assert_ne!(o1, o2);
+
+        let direct = FastPrpWrapper::new_256(&key1, domain);
+        let restored = FastPrpWrapper::from_cache_256(&key1, domain, &direct.save_cache());
+        let direct_batch = direct.batch_forward();
+        for x in 0..domain {
+            let y = direct.forward(x);
+            assert_eq!(y, direct_batch[x]);
+            assert_eq!(restored.forward(x), y);
+            assert_eq!(restored.inverse(y), x);
         }
     }
 }
